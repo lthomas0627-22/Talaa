@@ -3,7 +3,7 @@ import HealthKit
 import EventKit
 import Combine
 
-// MARK: - 1. Domain Models (The Data Contract)
+// MARK: - 1. Domain Models
 
 struct SleepBreakdown: Codable, Sendable {
     let totalMinutes: Int
@@ -36,8 +36,8 @@ struct AlertnessModelOutput: Codable, Sendable {
 }
 
 struct UserSurveyValidation: Codable, Sendable {
-    let subjectiveAlertnessRating: Int // 1 - 10 ground-truth label for model training
-    let predictionDelta: Int           // Difference between model prediction and user feeling
+    let subjectiveAlertnessRating: Int // 1 - 5 ground-truth label
+    let predictionDelta: Int
 }
 
 struct TalaaUnifiedPayload: Codable, Sendable {
@@ -60,14 +60,13 @@ final class TalaaPipelineEngine: ObservableObject {
     @Published var statusMessage: String = "Pipeline ready. Sync live data or load a test preset."
     @Published var isAuthorized: Bool = false
     
-    // Current State
     @Published var dataSourceLabel: String = "Simulator Preset (High Fatigue)"
     @Published var sleep = SleepBreakdown(totalMinutes: 310, deepMinutes: 35, remMinutes: 55, coreMinutes: 220, awakeMinutes: 30, sleepEfficiencyPercent: 91)
     @Published var biometrics = BiometricReadiness(hrvSDNNms: 38.2, hrv7DayBaselineMs: 52.0, hrvDeviationPercent: -26.5, restingHeartRateBPM: 67)
     @Published var commitments: [CalendarCommitment] = []
     
-    // Use Case 1: Subjective Alertness Survey (1 - 10)
-    @Published var userSubjectiveAlertness: Double = 4.0 {
+    // Scale is 1 to 5
+    @Published var userSubjectiveAlertness: Double = 3.0 {
         didSet { regenerateJSON() }
     }
     
@@ -77,15 +76,12 @@ final class TalaaPipelineEngine: ObservableObject {
         loadHighFatiguePreset()
     }
     
-    // MARK: Heuristic Alertness Calculation (Use Case 1)
     var computedAlertness: AlertnessModelOutput {
-        // Target 480 mins (8 hrs) sleep; weight restorative (Deep + REM) stages + HRV deviation
         let durationRatio = min(Double(sleep.totalMinutes) / 480.0, 1.1)
         let restorativeRatio = sleep.totalMinutes > 0
             ? Double(sleep.deepMinutes + sleep.remMinutes) / Double(sleep.totalMinutes)
             : 0.0
         
-        // Normal restorative sleep is ~40-45% of total sleep
         let sleepScore = (durationRatio * 60.0) + (min(restorativeRatio / 0.40, 1.0) * 25.0)
         let hrvModifier = max(min(biometrics.hrvDeviationPercent * 0.5, 15.0), -20.0)
         
@@ -112,11 +108,9 @@ final class TalaaPipelineEngine: ObservableObject {
         }
     }
     
-    // MARK: Live Apple HealthKit + EventKit Ingestion
     func syncLiveDeviceData() async {
         statusMessage = "Requesting HealthKit & Calendar access..."
         
-        // 1. Verify HealthKit Availability & Info.plist Safety
         let hasHealthKey = Bundle.main.object(forInfoDictionaryKey: "NSHealthShareUsageDescription") != nil
         guard HKHealthStore.isHealthDataAvailable(), hasHealthKey else {
             statusMessage = "HealthKit unavailable or missing Info.plist key. Using preset."
@@ -124,19 +118,13 @@ final class TalaaPipelineEngine: ObservableObject {
         }
         
         let hkSuccess = await requestHealthKitAuth()
-        
-        // 2. Verify Calendar Info.plist Safety (Prevents crash if key wasn't added yet)
         let hasCalKey = Bundle.main.object(forInfoDictionaryKey: "NSCalendarsFullAccessUsageDescription") != nil
             || Bundle.main.object(forInfoDictionaryKey: "NSCalendarsUsageDescription") != nil
         
         var ekSuccess = false
-        if hasCalKey {
-            ekSuccess = await requestCalendarAuth()
-        }
-        
+        if hasCalKey { ekSuccess = await requestCalendarAuth() }
         isAuthorized = hkSuccess
         
-        // 3. Query Sleep Stages, HRV, RHR, and Calendar
         let fetchedSleep = await queryLast24hSleep()
         let fetchedHRV = await queryLatestQuantity(id: .heartRateVariabilitySDNN, unit: HKUnit.secondUnit(with: .milli))
         let fetchedRHR = await queryLatestQuantity(id: .restingHeartRate, unit: HKUnit.count().unitDivided(by: .minute()))
@@ -145,7 +133,6 @@ final class TalaaPipelineEngine: ObservableObject {
             self.sleep = fetchedSleep
             self.dataSourceLabel = "Live Apple HealthKit"
         } else {
-            // Simulator fallback if Health app has 0 recorded sleep samples
             self.sleep = SleepBreakdown(totalMinutes: 0, deepMinutes: 0, remMinutes: 0, coreMinutes: 0, awakeMinutes: 0, sleepEfficiencyPercent: 0)
             self.dataSourceLabel = "Live HealthKit (0 samples in Simulator)"
         }
@@ -171,12 +158,11 @@ final class TalaaPipelineEngine: ObservableObject {
             : "Connected to HealthKit (Simulator database has 0 sleep records; use presets below to test)."
     }
     
-    // MARK: Simulation Presets for Team Demos
     func loadHighFatiguePreset() {
         dataSourceLabel = "Simulator Preset: High Strain (Midterm Week)"
         sleep = SleepBreakdown(totalMinutes: 285, deepMinutes: 30, remMinutes: 45, coreMinutes: 210, awakeMinutes: 35, sleepEfficiencyPercent: 89)
         biometrics = BiometricReadiness(hrvSDNNms: 36.5, hrv7DayBaselineMs: 52.0, hrvDeviationPercent: -29.8, restingHeartRateBPM: 69)
-        userSubjectiveAlertness = 3.0
+        userSubjectiveAlertness = 2.0
         commitments = sampleCommitments()
         statusMessage = "Loaded High Strain preset (4h 45m sleep, -29.8% HRV)."
         regenerateJSON()
@@ -186,17 +172,16 @@ final class TalaaPipelineEngine: ObservableObject {
         dataSourceLabel = "Simulator Preset: Optimal Recovery"
         sleep = SleepBreakdown(totalMinutes: 475, deepMinutes: 95, remMinutes: 110, coreMinutes: 270, awakeMinutes: 15, sleepEfficiencyPercent: 97)
         biometrics = BiometricReadiness(hrvSDNNms: 56.4, hrv7DayBaselineMs: 52.0, hrvDeviationPercent: 8.5, restingHeartRateBPM: 58)
-        userSubjectiveAlertness = 9.0
+        userSubjectiveAlertness = 5.0
         commitments = sampleCommitments()
         statusMessage = "Loaded Optimal Recovery preset (7h 55m sleep, +8.5% HRV)."
         regenerateJSON()
     }
     
-    // MARK: JSON Serialization
     func regenerateJSON() {
         let prediction = computedAlertness
         let userRatingInt = Int(userSubjectiveAlertness.rounded())
-        let delta = prediction.predictedAlertnessScore - (userRatingInt * 10)
+        let delta = prediction.predictedAlertnessScore - (userRatingInt * 20)
         
         let payload = TalaaUnifiedPayload(
             timestampISO: ISO8601DateFormatter().string(from: Date()),
@@ -219,7 +204,6 @@ final class TalaaPipelineEngine: ObservableObject {
         }
     }
     
-    // MARK: Private HealthKit & EventKit Helpers
     private func requestHealthKitAuth() async -> Bool {
         var readTypes: Set<HKObjectType> = []
         if let sleepType = HKObjectType.categoryType(forIdentifier: .sleepAnalysis) { readTypes.insert(sleepType) }
@@ -343,7 +327,7 @@ final class TalaaPipelineEngine: ObservableObject {
     }
 }
 
-// MARK: - 3. SwiftUI Interface
+// MARK: - 3. Interface
 
 struct ContentView: View {
     @StateObject private var engine = TalaaPipelineEngine()
@@ -353,7 +337,6 @@ struct ContentView: View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 16) {
-                    // Status Banner
                     HStack(spacing: 10) {
                         Image(systemName: "waveform.path.ecg.rectangle.fill")
                             .font(.title2)
@@ -372,7 +355,6 @@ struct ContentView: View {
                     .background(Color(.secondarySystemBackground))
                     .clipShape(RoundedRectangle(cornerRadius: 12))
                     
-                    // Data Source & Preset Controls
                     VStack(spacing: 8) {
                         Button {
                             Task { await engine.syncLiveDeviceData() }
@@ -399,7 +381,6 @@ struct ContentView: View {
                         }
                     }
                     
-                    // Use Case 1: Alertness Prediction & Sleep Summary
                     VStack(alignment: .leading, spacing: 12) {
                         HStack {
                             Text("Use Case 1: Morning Alertness")
@@ -427,13 +408,13 @@ struct ContentView: View {
                     .background(Color(.secondarySystemBackground))
                     .clipShape(RoundedRectangle(cornerRadius: 14))
                     
-                    // Subjective Survey Validation (Model Training Input)
+                    // 1 - 5 Survey Slider
                     VStack(alignment: .leading, spacing: 8) {
                         HStack {
                             Text("User Validation Survey")
                                 .font(.subheadline.bold())
                             Spacer()
-                            Text("\(Int(engine.userSubjectiveAlertness))/10 Alertness")
+                            Text("\(Int(engine.userSubjectiveAlertness))/5 Alertness")
                                 .font(.subheadline.bold())
                                 .foregroundStyle(.indigo)
                         }
@@ -441,14 +422,13 @@ struct ContentView: View {
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                         
-                        Slider(value: $engine.userSubjectiveAlertness, in: 1...10, step: 1)
+                        Slider(value: $engine.userSubjectiveAlertness, in: 1...5, step: 1)
                             .tint(.indigo)
                     }
                     .padding()
                     .background(Color(.secondarySystemBackground))
                     .clipShape(RoundedRectangle(cornerRadius: 14))
                     
-                    // Unified JSON Context Payload Output
                     VStack(alignment: .leading, spacing: 8) {
                         HStack {
                             Text("LLM Context Payload (JSON)")
@@ -513,6 +493,3 @@ struct MetricTile: View {
     }
 }
 
-#Preview {
-    ContentView()
-}
